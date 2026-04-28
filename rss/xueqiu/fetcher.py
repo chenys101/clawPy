@@ -259,6 +259,16 @@ class XueqiuFetcher:
                     continue
         return None
 
+    def _get_screen_name(self, user_id: str) -> str:
+        """提取的公共方法：获取用户的 screen_name"""
+        try:
+            user_data = self._browser_fetch_json(
+                f"/statuses/original/show.json?user_id={user_id}"
+            )
+            return user_data.get("user", {}).get("screen_name", user_id)
+        except Exception:
+            return user_id
+
     # ================================================================
     # 路由实现
     # ================================================================
@@ -586,14 +596,7 @@ class XueqiuFetcher:
         data = self._browser_fetch_json(f"/favorites.json?userid={user_id}")
 
         # 获取用户名
-        screen_name = user_id
-        try:
-            user_data = self._browser_fetch_json(
-                f"/statuses/original/show.json?user_id={user_id}"
-            )
-            screen_name = user_data.get("user", {}).get("screen_name", user_id)
-        except Exception:
-            pass
+        screen_name = self._get_screen_name(user_id)
 
         items = []
         for item in data.get("list", []):
@@ -753,14 +756,7 @@ class XueqiuFetcher:
         )
         stocks = data.get("data", {}).get("stocks", [])
 
-        screen_name = user_id
-        try:
-            user_data = self._browser_fetch_json(
-                f"/statuses/original/show.json?user_id={user_id}"
-            )
-            screen_name = user_data.get("user", {}).get("screen_name", user_id)
-        except Exception:
-            pass
+        screen_name = self._get_screen_name(user_id)
 
         items = []
         for item in stocks:
