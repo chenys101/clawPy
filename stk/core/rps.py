@@ -454,6 +454,74 @@ class RPSCalculator:
         finally:
             conn.close()
 
+    def _get_trading_days(self, conn: sqlite3.Connection, start_date: Optional[str], end_date: Optional[str]) -> list:
+        """从数据库中提取交易日列表，处理按年分表及默认表的情况"""
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT name FROM sqlite_master
+            WHERE type='table' AND name LIKE 'daily_quotes_%'
+            ORDER BY name
+        """)
+        yearly_tables = [row[0] for row in cursor.fetchall()]
+
+        # 补全日期范围
+        if start_date is None or end_date is None:
+            if yearly_tables:
+                union_parts = [f"SELECT MIN(trade_date) AS min_date, MAX(trade_date) AS max_date FROM {table}" 
+                               for table in yearly_tables]
+                df = pd.read_sql_query(" UNION ALL ".join(union_parts), conn)
+                min_date, max_date = df['min_date'].min(), df['max_date'].max()
+            else:
+                cursor.execute("SELECT MIN(trade_date), MAX(trade_date) FROM daily_quotes")
+                min_date, max_date = cursor.fetchone()
+
+            start_date = min_date if start_date is None else start_date
+            end_date = max_date if end_date is None else end_date
+
+        # 获取交易日列表
+        if yearly_tables:
+            start_year, end_year = int(start_date[:4]), int(end_date[:4])
+            relevant_tables = [t for t in yearly_tables if start_year <= int(t.split('_')[-1]) <= end_year]
+
+            if relevant_tables:
+                union_parts = [f"SELECT DISTINCT trade_date FROM {table} WHERE trade_date >= ? AND trade_date <= ?" 
+                               for table in relevant_tables]
+                params = [start_date, end_date] * len(relevant_tables)
+                df = pd.read_sql_query(" UNION ALL ".join(union_parts), conn, params=params)
+                return sorted(df['trade_date'].unique().tolist())
+            return []
+        else:
+            query = """
+                SELECT DISTINCT trade_date FROM daily_quotes
+                WHERE trade_date >= ? AND trade_date <= ? ORDER BY trade_date
+            """
+            return pd.read_sql_query(query, conn, params=(start_date, end_date))['trade_date'].tolist()
+
+    def _calculate_period_historical_rps(self, period: int, trade_dates: List[str], save_to_db: bool) -> Optional[pd.DataFrame]:
+        """计算单一周期内所有交易日的RPS，合并结果并选择性存库"""
+        logger.info(f"\n开始计算 {period}日 RPS...")
+        period_results = []
+        
+        for i, date in enumerate(trade_dates):
+            logger.info(f"[{i+1}/{len(trade_dates)}] 计算日期 {date}")
+            try:
+                df = self.calculate_all_stocks_rps(period, date)
+                if not df.empty:
+                    period_results.append(df)
+            except Exception as e:
+                logger.error(f"计算 {date} 的RPS失败: {e}")
+
+        logger.success(f"{period}日 RPS计算完成，共 {len(period_results)} 个交易日")
+        
+        if not period_results:
+            return None
+            
+        combined_df = pd.concat(period_results, ignore_index=True)
+        if save_to_db:
+            self.save_historical_rps_to_db(combined_df, period)
+            
+        return combined_df
+
     def calculate_historical_rps(self, periods: List[int] = [60, 120, 250],
                                   start_date: Optional[str] = None,
                                   end_date: Optional[str] = None,
@@ -474,107 +542,22 @@ class RPSCalculator:
         logger.info("开始批量计算历史RPS数据")
         logger.info("=" * 60)
 
-        # 获取所有交易日期
         conn = sqlite3.connect(self.db_path)
         try:
-            # 检查是否存在按年分表
-            cursor = conn.cursor()
-            cursor.execute("""
-                SELECT name FROM sqlite_master
-                WHERE type='table' AND name LIKE 'daily_quotes_%'
-                ORDER BY name
-            """)
-            yearly_tables = [row[0] for row in cursor.fetchall()]
-
-            if start_date is None or end_date is None:
-                if yearly_tables:
-                    # 使用按年分表查询日期范围
-                    union_parts = []
-                    for table in yearly_tables:
-                        union_parts.append(f"SELECT MIN(trade_date) AS min_date, MAX(trade_date) AS max_date FROM {table}")
-                    query = f"{' UNION ALL '.join(union_parts)}"
-                    df = pd.read_sql_query(query, conn)
-                    min_date = df['min_date'].min()
-                    max_date = df['max_date'].max()
-                else:
-                    # 使用默认表
-                    cursor.execute("""
-                        SELECT MIN(trade_date), MAX(trade_date)
-                        FROM daily_quotes
-                    """)
-                    min_date, max_date = cursor.fetchone()
-
-                if start_date is None:
-                    start_date = min_date
-                if end_date is None:
-                    end_date = max_date
-
-            # 获取所有交易日
-            if yearly_tables:
-                # 筛选需要的年表
-                start_year = int(start_date[:4])
-                end_year = int(end_date[:4])
-                relevant_tables = [t for t in yearly_tables
-                                   if start_year <= int(t.split('_')[-1]) <= end_year]
-
-                if relevant_tables:
-                    union_parts = []
-                    for table in relevant_tables:
-                        union_parts.append(f"SELECT DISTINCT trade_date FROM {table} WHERE trade_date >= ? AND trade_date <= ?")
-                    query = f"{' UNION ALL '.join(union_parts)}"
-                    params = [start_date, end_date] * len(relevant_tables)
-                    df = pd.read_sql_query(query, conn, params=params)
-                    trade_dates = sorted(df['trade_date'].unique().tolist())
-                else:
-                    trade_dates = []
-            else:
-                # 使用默认表
-                query = """
-                    SELECT DISTINCT trade_date
-                    FROM daily_quotes
-                    WHERE trade_date >= ? AND trade_date <= ?
-                    ORDER BY trade_date
-                """
-                trade_dates = pd.read_sql_query(query, conn, params=(start_date, end_date))['trade_date'].tolist()
-
-            logger.info(f"日期范围: {start_date} ~ {end_date}")
+            trade_dates = self._get_trading_days(conn, start_date, end_date)
+            actual_start = trade_dates[0] if trade_dates else start_date
+            actual_end = trade_dates[-1] if trade_dates else end_date
+            logger.info(f"日期范围: {actual_start} ~ {actual_end}")
             logger.info(f"交易日数量: {len(trade_dates)}")
             logger.info(f"RPS周期: {periods}")
-
         finally:
             conn.close()
 
-        # 对每个周期计算所有交易日的RPS
         results = {}
         for period in periods:
-            logger.info(f"\n开始计算 {period}日 RPS...")
-
-            period_results = []
-            for i, end_date in enumerate(trade_dates):
-                logger.info(f"[{i+1}/{len(trade_dates)}] 计算日期 {end_date}")
-
-                try:
-                    df = self.calculate_all_stocks_rps(period, end_date)
-                    if not df.empty:
-                        period_results.append({
-                            'end_date': end_date,
-                            'df': df,
-                            'count': len(df)
-                        })
-                except Exception as e:
-                    logger.error(f"计算 {end_date} 的RPS失败: {e}")
-
-            logger.success(f"{period}日 RPS计算完成，共 {len(period_results)} 个交易日")
-
-            # 合并所有交易日的数据
-            all_dfs = [item['df'] for item in period_results]
-            if all_dfs:
-                combined_df = pd.concat(all_dfs, ignore_index=True)
+            combined_df = self._calculate_period_historical_rps(period, trade_dates, save_to_db)
+            if combined_df is not None:
                 results[period] = combined_df
-
-                # 保存到数据库
-                if save_to_db:
-                    self.save_historical_rps_to_db(combined_df, period)
 
         logger.success("=" * 60)
         logger.success("历史RPS计算完成!")
