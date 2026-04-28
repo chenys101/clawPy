@@ -18,14 +18,14 @@
 **Files:**
 - Modify: `/workspace/rss/xueqiu/fetcher.py:1-200`
 
-- [ ] **Step 1: Write the failing test (or run existing test to ensure it fails/passes before refactoring)**
+- [x] **Step 1: Write the failing test (or run existing test to ensure it fails/passes before refactoring)**
 
 ```bash
 # 假设存在对应的测试
 python -m unittest tests/test_fetcher.py
 ```
 
-- [ ] **Step 2: 提取 `_get_screen_name` 共享方法**
+- [x] **Step 2: 提取 `_get_screen_name` 共享方法**
 
 ```python
     def _get_screen_name(self, user_id: str) -> str:
@@ -39,7 +39,7 @@ python -m unittest tests/test_fetcher.py
             return user_id
 ```
 
-- [ ] **Step 3: 替换 `favorite` 和 `user_stock` 中的重复代码**
+- [x] **Step 3: 替换 `favorite` 和 `user_stock` 中的重复代码**
 
 ```python
     def favorite(self, user_id: str) -> Feed:
@@ -65,13 +65,13 @@ python -m unittest tests/test_fetcher.py
         # ...后续逻辑保持不变
 ```
 
-- [ ] **Step 4: Run test to verify it passes**
+- [x] **Step 4: Run test to verify it passes**
 
 ```bash
 python -m unittest tests/test_fetcher.py
 ```
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add /workspace/rss/xueqiu/fetcher.py
