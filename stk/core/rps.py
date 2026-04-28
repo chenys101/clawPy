@@ -152,7 +152,7 @@ class RPSCalculator:
                                 end_date: Optional[str] = None,
                                 min_data_days: Optional[int] = None) -> pd.DataFrame:
         """
-        计算所有股票的RPS值
+        计算所有股票的RPS值（优化版：使用 Pandas 一次性计算，消除 N+1 查询）
         
         Args:
             period: RPS统计周期（天数），如120、250
@@ -167,10 +167,16 @@ class RPSCalculator:
         
         logger.info(f"开始计算 {period}日 RPS，截止日期: {end_date or '最新'}")
         
-        # 获取所有股票列表
         conn = sqlite3.connect(self.db_path)
         try:
-            # 检查是否存在按年分表，使用UNION ALL查询
+            if end_date is None:
+                end_date = datetime.now().strftime("%Y-%m-%d")
+
+            # 确定可能需要查询的表
+            end_year = int(end_date[:4])
+            estimated_years = (period // 250) + 2
+            start_year = max(end_year - estimated_years, 2024)
+
             cursor = conn.cursor()
             cursor.execute("""
                 SELECT name FROM sqlite_master
@@ -179,61 +185,109 @@ class RPSCalculator:
             """)
             yearly_tables = [row[0] for row in cursor.fetchall()]
 
+            tables_to_query = []
             if yearly_tables:
-                # 使用按年分表查询
-                union_parts = []
-                for table in yearly_tables:
-                    union_parts.append(f"SELECT DISTINCT code FROM {table}")
-                query = f"{' UNION ALL '.join(union_parts)}"
-                df = pd.read_sql_query(query, conn)
-                stock_codes = df['code'].unique().tolist()
-            else:
-                # 使用默认表
-                query = """
-                    SELECT DISTINCT code
-                    FROM daily_quotes
-                """
-                stock_codes = pd.read_sql_query(query, conn)['code'].tolist()
+                for year in range(start_year, end_year + 1):
+                    table_name = f"daily_quotes_{year}"
+                    if table_name in yearly_tables:
+                        tables_to_query.append(table_name)
 
-            stock_codes.sort()
-            logger.info(f"共 {len(stock_codes)} 只股票参与计算")
+            # 如果没有找到年表，检查是否存在默认表
+            if not tables_to_query:
+                cursor.execute("""
+                    SELECT name FROM sqlite_master
+                    WHERE type='table' AND name='daily_quotes'
+                """)
+                if cursor.fetchone():
+                    tables_to_query = ['daily_quotes']
+
+            if not tables_to_query:
+                logger.warning("未找到任何行情数据表")
+                return pd.DataFrame()
+
+            # 构建 UNION ALL 查询，并使用窗口函数获取最新的记录（rn=1）和最早的记录（rn=period）
+            union_parts = []
+            for table in tables_to_query:
+                union_parts.append(f"""
+                    SELECT code, trade_date, close_price
+                    FROM {table}
+                    WHERE trade_date <= ?
+                """)
+            
+            full_query = f"""
+                SELECT code, trade_date, close_price,
+                       ROW_NUMBER() OVER (PARTITION BY code ORDER BY trade_date DESC) as rn
+                FROM ({' UNION ALL '.join(union_parts)})
+            """
+            
+            query = f"""
+                WITH ranked AS (
+                    {full_query}
+                )
+                SELECT code, close_price, rn
+                FROM ranked
+                WHERE rn = 1 OR rn = ?
+            """
+            params = [end_date] * len(tables_to_query) + [period]
+            
+            # 一次性读取所需数据
+            df_prices = pd.read_sql_query(query, conn, params=params)
+            
+            if df_prices.empty:
+                logger.warning("没有足够数据计算RPS")
+                return pd.DataFrame()
+
+            # 使用 pivot 转换数据格式：行是 code，列是 rn (1 和 period)
+            # 注意：使用 groupby 处理可能存在的重复或缺失数据
+            pivot_df = df_prices.pivot(index='code', columns='rn', values='close_price')
+            
+            # 过滤出同时拥有 start_price (rn=period) 和 end_price (rn=1) 的股票
+            if 1 not in pivot_df.columns or period not in pivot_df.columns:
+                logger.warning("数据不足，无法计算涨跌幅")
+                return pd.DataFrame()
+                
+            valid_df = pivot_df.dropna(subset=[1, period]).copy()
+            if valid_df.empty:
+                logger.warning("没有股票满足周期天数要求")
+                return pd.DataFrame()
+
+            # 过滤掉 start_price <= 0 的异常数据
+            valid_df = valid_df[valid_df[period] > 0]
+            
+            # 计算涨跌幅
+            valid_df['change_pct'] = (valid_df[1] - valid_df[period]) / valid_df[period] * 100
+            valid_df['change_pct'] = valid_df['change_pct'].round(2)
+            
+            # 整理结果为需要的格式
+            results_df = valid_df[['change_pct']].reset_index()
+            results_df.columns.name = None  # 移除由于 pivot 带来的列名
+            results_df['period'] = period
+            results_df['end_date'] = end_date
+            
+            if results_df.empty:
+                logger.warning("没有足够数据计算RPS")
+                return pd.DataFrame()
+            
+            logger.info(f"成功计算 {len(results_df)} 只股票的涨跌幅")
+            
+            # 按涨跌幅从高到低排序
+            df = results_df.sort_values('change_pct', ascending=False).reset_index(drop=True)
+            
+            # 计算RPS值
+            total_stocks = len(df)
+            df['rank'] = df.index + 1
+            df['rps'] = 100 * (total_stocks - df['rank'] + 1) / total_stocks
+            df['rps'] = df['rps'].round(2)
+            
+            logger.success(f"RPS计算完成，共 {total_stocks} 只股票")
+            
+            return df
+
+        except Exception as e:
+            logger.error(f"计算所有股票RPS失败: {e}")
+            return pd.DataFrame()
         finally:
             conn.close()
-        
-        # 计算每只股票的涨跌幅
-        results = []
-        for code in stock_codes:
-            change_pct = self.calculate_period_change(code, period, end_date)
-            
-            if change_pct is not None:
-                results.append({
-                    'code': code,
-                    'change_pct': change_pct,
-                    'period': period,
-                    'end_date': end_date
-                })
-        
-        if not results:
-            logger.warning("没有足够数据计算RPS")
-            return pd.DataFrame()
-        
-        logger.info(f"成功计算 {len(results)} 只股票的涨跌幅")
-        
-        # 转换为DataFrame并排序
-        df = pd.DataFrame(results)
-        
-        # 按涨跌幅从高到低排序
-        df = df.sort_values('change_pct', ascending=False).reset_index(drop=True)
-        
-        # 计算RPS值
-        total_stocks = len(df)
-        df['rank'] = df.index + 1
-        df['rps'] = 100 * (total_stocks - df['rank'] + 1) / total_stocks
-        df['rps'] = df['rps'].round(2)
-        
-        logger.success(f"RPS计算完成，共 {total_stocks} 只股票")
-        
-        return df
     
     def get_top_stocks_by_rps(self, period: int, top_n: int = 50,
                               min_rps: float = 80.0,
